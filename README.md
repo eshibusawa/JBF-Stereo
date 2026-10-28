@@ -20,6 +20,12 @@ see more detail for [ELAS](./Python/ELAS/README.md).
 
 see more detail for [TGV](./Python/TGV/README.md).
 
+## Result of CVF and IFM
+<img src="data/teddy/im2.png" width="237px"/><img src="imgs/disparity_cvf.png" width="237px"/><img src="imgs/disparity_ifm.png" width="237px"/><img src="imgs/disparity_ifm.webp" width="237px"/>
+
+CVF (cost-volume filtering with the guided filter), IFM (in-loop feedback matching, the final result) and the refined disparity of every pass of IFM.
+see more detail for [CVF and IFM](./Python/CVF/README.md).
+
 ## Requirements
 ***JBF-Stereo*** requires an NVIDIA GPU with a CUDA driver and conda (Miniconda / Anaconda).
 The following libraries are installed from conda by [Python/environment_min.yaml](./Python/environment_min.yaml):
@@ -35,6 +41,6 @@ conda activate jbf-stereo-20260921
 ## Usage
 ```sh
 cd Python
-# compute disparity using block matching and apply JBF, PM, TGV, ELAS
+# compute disparity using block matching and apply JBF, and CVF, IFM, PM, TGV, ELAS, and write the images (turbo colormap)
 python stereo_main.py
 ```

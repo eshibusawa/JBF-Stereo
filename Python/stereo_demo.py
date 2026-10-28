@@ -1,5 +1,5 @@
 # This file is part of JBF-Stereo.
-# Copyright (c) 2022, Eijiro Shibusawa <phd_kimberlite@yahoo.co.jp>
+# Copyright (c) 2022, 2026, Eijiro Shibusawa <phd_kimberlite@yahoo.co.jp>
 # All rights reserved.
 #
 # Redistribution and use in source and binary forms, with or without
@@ -23,9 +23,9 @@
 # SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 import cv2
+import cupy as cp
 
 import add_path
-from colormap import disparity_to_colormap
 from jbf import joint_bilateral_filter as jbf
 from jbf import joint_bilateral_filter_parameters as jbf_param
 from patch_match import patch_match_stereo
@@ -33,29 +33,32 @@ from elas import ELAS as elas
 from elas_params import elas_params as elas_param
 from tgv import TGV as tgv
 from tgv_params import tgv_params as tgv_param
+from cvf_stereo import CvfStereo, CvfStereoParameters
+from ifm_stereo import IfmStereo, IfmStereoParameters
 
-def jbf_demo(l, r, max_disparity, max_disparity_visualization):
+def jbf_demo(l, r, max_disparity):
     stereo = cv2.StereoBM_create(numDisparities=max_disparity, blockSize=7)
-    disparity = stereo.compute(l, r)
-    di = disparity_to_colormap(disparity/16, 1, max_disparity_visualization)
-    cv2.imwrite('disparity_block_matching.png', di)
+    disparity_block_matching = stereo.compute(l, r)
 
+    disparity = disparity_block_matching.copy()
     cv2.filterSpeckles(disparity, -16, 32, 16)
-    di = disparity_to_colormap(disparity/16, 1, max_disparity_visualization)
-    cv2.imwrite('disparity_speckle.png', di)
+    disparity_speckle = disparity.copy()
 
-    mask = disparity < 0
     p = jbf_param()
-    p.radius_h = 5
-    p.radius_v = 5
-    p.sigma_space = 3
+    p.radius_h = 9
+    p.radius_v = 9
+    p.jnf_radius_h = 9
+    p.jnf_radius_v = 9
+    p.border_img = 'invalid'
+    p.border_guide = 'clamp'
+    p.sigma_space = 9
     p.range_min = 0
     p.range_max = 255
-    p.sigma_range = 3
+    p.sigma_range = 10
     filter = jbf(p)
     disparity = filter.apply(disparity, l)
 
-    return disparity
+    return disparity_block_matching, disparity_speckle, disparity
 
 def patch_match_demo(l, r, max_disparity):
     pm = patch_match_stereo()
@@ -99,3 +102,19 @@ def tgv_demo(l, r, max_disparity):
     t.process(l, r)
 
     return t.get_disparity('LASW'), t.get_disparity('TGV')
+
+def cvf_demo(l, r, max_disparity):
+    # l, r: (H, W, 3) uint8 BGR images, the disparity labels are 1..max_disparity - 1
+    p = CvfStereoParameters()
+    p.max_disparity = max_disparity - 1
+    cvf = CvfStereo(p)
+
+    return cp.asnumpy(cvf.compute_disparity(cp.asarray(l), cp.asarray(r), 1))
+
+def ifm_demo(l, r, max_disparity):
+    # l, r: (H, W, 3) uint8 BGR images
+    p = IfmStereoParameters()
+    p.num_disparities = max_disparity
+    passes = IfmStereo(p).compute_disparity(l, r)
+
+    return cp.asnumpy(passes[-1]['final'])

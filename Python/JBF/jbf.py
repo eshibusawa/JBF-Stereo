@@ -1,5 +1,5 @@
 # This file is part of JBF-Stereo.
-# Copyright (c) 2022, Eijiro Shibusawa <phd_kimberlite@yahoo.co.jp>
+# Copyright (c) 2022, 2026, Eijiro Shibusawa <phd_kimberlite@yahoo.co.jp>
 # All rights reserved.
 #
 # Redistribution and use in source and binary forms, with or without
@@ -30,11 +30,37 @@ import cupy as cp
 
 from texture import create_texture_object
 
+# Out-of-image handling by name -> CUDA address mode (point filter, unnormalized coordinates).
+#   'border': samples outside the image read 0       'clamp': samples outside read the nearest edge pixel
+ADDRESS_MODES = {
+    'border': cp.cuda.runtime.cudaAddressModeBorder,
+    'clamp': cp.cuda.runtime.cudaAddressModeClamp,
+}
+
+
+# pixel_type -> (CUDA type, numpy dtype)
+PIXEL_TYPES = {
+    'int16': ('short', np.int16),
+    'float32': ('float', np.float32),
+}
+
+
 class joint_bilateral_filter_parameters():
     def __init__(self):
-        self.radius_h = 5
-        self.radius_v = 5
-        self.sigma_space = 10
+        # the defaults refine the disparity of a block matching (cv2.StereoBM) of the Middlebury teddy (stereo_demo.jbf_demo)
+        self.radius_h = 9   # window of the weighted joint bilateral filter
+        self.radius_v = 9
+        self.jnf_radius_h = 9   # window of the joint nearest filter (None: same as the bilateral filter);
+        self.jnf_radius_v = 9   # it picks its value from this window, so a smaller one than the bilateral filter leaves holes
+        self.use_jnf = True   # False: the output is the weighted joint bilateral filter value (no nearest filter)
+        self.pixel_type = 'int16'   # 'int16': disparity (x16 fixed point, negative = invalid), 'float32': cost (needs use_jnf=False)
+        # What lies outside the image, per texture:
+        #   border_img  : 'invalid' (outside = invalid pixel: weight 0, skipped by the nearest filter),
+        #                 'clamp' (nearest edge pixel) or 'border' (reads 0, a *valid* disparity 0 = JBF-Stereo's original)
+        #   border_guide: 'clamp' or 'border' (reads 0)
+        self.border_img = 'invalid'
+        self.border_guide = 'clamp'
+        self.sigma_space = 9
         self.range_min = 0
         self.range_max = 256
         self.sigma_range = 10
@@ -42,11 +68,21 @@ class joint_bilateral_filter_parameters():
 
 class joint_bilateral_filter():
     def __init__(self, param):
+        self.radius_h = param.radius_h
+        self.radius_v = param.radius_v
+        self.jnf_radius_h = param.radius_h if param.jnf_radius_h is None else param.jnf_radius_h
+        self.jnf_radius_v = param.radius_v if param.jnf_radius_v is None else param.jnf_radius_v
+        if param.border_img not in ('invalid', 'clamp', 'border'):
+            raise ValueError("border_img must be 'invalid', 'clamp' or 'border': %r" % (param.border_img,))
+        if param.border_guide not in ADDRESS_MODES:
+            raise ValueError("border_guide must be one of %s: %r" % (sorted(ADDRESS_MODES), param.border_guide))
+        self.use_jnf = param.use_jnf
+        self.pixel_type = param.pixel_type
+        self.border_img = param.border_img
+        self.border_guide = param.border_guide
         self.compute_kernel(param)
         self.compile_module()
         self.upload_kernel()
-        self.radius_h = param.radius_h
-        self.radius_v = param.radius_v
 
     def compute_kernel(self, param):
         r = np.arange(param.range_min, param.range_max + 1)
@@ -62,10 +98,22 @@ class joint_bilateral_filter():
         self.spatial_kernel = np.exp(-0.5 * d_vh / param.sigma_space / param.sigma_space).astype(np.float32)
 
     def compile_module(self):
+        if self.pixel_type not in PIXEL_TYPES:
+            raise ValueError("pixel_type must be one of %s: %r" % (sorted(PIXEL_TYPES), self.pixel_type))
+        if self.pixel_type == 'float32' and self.use_jnf:
+            raise ValueError("pixel_type 'float32' (cost) needs use_jnf=False: the joint nearest filter selects a label")
         fpfn = os.path.join(os.path.dirname(__file__), 'jbf_cuda.cu')
         # load raw kernel
         with open(fpfn, 'r') as f:
             cuda_source = f.read()
+        # window radii and the out-of-image rule are compile-time constants (the loops unroll completely)
+        cuda_source = cuda_source.replace('BILATERAL_FILTER_RADIUS_H', str(self.radius_h))
+        cuda_source = cuda_source.replace('BILATERAL_FILTER_RADIUS_V', str(self.radius_v))
+        cuda_source = cuda_source.replace('NEAREST_FILTER_RADIUS_H', str(self.jnf_radius_h))
+        cuda_source = cuda_source.replace('NEAREST_FILTER_RADIUS_V', str(self.jnf_radius_v))
+        cuda_source = cuda_source.replace('BILATERAL_FILTER_PIXEL_TYPE', PIXEL_TYPES[self.pixel_type][0])
+        cuda_source = cuda_source.replace('BILATERAL_FILTER_USE_NEAREST_FILTER', str(int(self.use_jnf)))
+        cuda_source = cuda_source.replace('BILATERAL_FILTER_OUTSIDE_IS_INVALID', str(int(self.border_img == 'invalid')))
         cuda_source = cuda_source.replace('BILATERAL_FILTER_COEFFICIENTS_SIZE_RANGE', str(self.range_kernel.size))
         cuda_source = cuda_source.replace('BILATERAL_FILTER_COEFFICIENTS_SIZE_SPACE', str(self.spatial_kernel.size))
         self.module = cp.RawModule(code=cuda_source)
@@ -80,37 +128,43 @@ class joint_bilateral_filter():
         spatial_kernel_gpu = cp.ndarray(self.spatial_kernel.shape, cp.float32, spatial_kernel_gpu_ptr)
         spatial_kernel_gpu[:] = cp.array(self.spatial_kernel)
 
-    def apply(self, img, guide_img):
-        assert img.dtype == np.int16
+    def set_guide(self, guide_img):
+        """guide_img: (H, W) uint8 array (numpy or cupy). Keeps its texture for `filter_gpu`."""
         assert guide_img.dtype == np.uint8
+        self.guide_gpu = cp.array(guide_img, dtype=cp.uint8)
+        assert self.guide_gpu.flags.c_contiguous
+        self.guide_texture = create_texture_object(self.guide_gpu, ADDRESS_MODES[self.border_guide])
 
-        # upload images
-        img_gpu = cp.array(img, dtype=cp.int16)
-        guide_img_gpu = cp.array(guide_img, dtype=cp.uint8)
-        img_filtered_gpu = cp.zeros(img.shape, dtype=img_gpu.dtype)
-
+    def filter_gpu(self, img_gpu):
+        """img_gpu: (H, W) cupy array of the pixel type, same size as the guide. Returns the filtered cupy array."""
+        assert img_gpu.dtype == PIXEL_TYPES[self.pixel_type][1]
         assert img_gpu.flags.c_contiguous
-        assert guide_img_gpu.flags.c_contiguous
-        assert img_filtered_gpu.flags.c_contiguous
-
-        img_to = create_texture_object(img_gpu)
-        guide_img_to = create_texture_object(guide_img_gpu)
+        assert img_gpu.shape == self.guide_gpu.shape
+        img_filtered_gpu = cp.zeros(img_gpu.shape, dtype=img_gpu.dtype)
+        # 'invalid' is decided in the kernel; the texture only has to stay in range there
+        img_to = create_texture_object(img_gpu, ADDRESS_MODES['border' if self.border_img == 'border' else 'clamp'])
 
         sz_block = 16, 16
-        sz_grid = math.ceil(img_filtered_gpu.shape[1] / sz_block[0]), math.ceil(img_filtered_gpu.shape[0] / sz_block[1])
-        # call the kernel
+        sz_grid = math.ceil(img_gpu.shape[1] / sz_block[0]), math.ceil(img_gpu.shape[0] / sz_block[1])
         self.jbf(
             block=sz_block,
             grid=sz_grid,
-            args=(
-                img_filtered_gpu,
-                img_to,
-                guide_img_to,
-                self.radius_h,
-                self.radius_v,
-                img_filtered_gpu.shape[1],
-                img_filtered_gpu.shape[0]
-            )
-        )
+            args=(img_filtered_gpu, img_to, self.guide_texture, img_gpu.shape[1], img_gpu.shape[0]))
+        return img_filtered_gpu
 
-        return cp.asnumpy(img_filtered_gpu)
+    def apply(self, img, guide_img):
+        """numpy in, numpy out (img: pixel type, guide_img: uint8)."""
+        assert img.dtype == PIXEL_TYPES[self.pixel_type][1]
+        self.set_guide(guide_img)
+        return cp.asnumpy(self.filter_gpu(cp.array(img)))
+
+    def binary_range_filter(self, img_gpu, threshold, radius):
+        """Average of the neighbours closer than `threshold` to the center (img_gpu: (H, W) float32 cupy array)."""
+        assert img_gpu.dtype == cp.float32
+        height, width = img_gpu.shape
+        out = cp.empty_like(img_gpu)
+        sz_block = 16, 16
+        sz_grid = math.ceil(width / sz_block[0]), math.ceil(height / sz_block[1])
+        self.module.get_function('binaryRangeFilter')(
+            block=sz_block, grid=sz_grid, args=(out, img_gpu, cp.float32(threshold), radius, width, height))
+        return out
